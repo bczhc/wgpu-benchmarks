@@ -64,15 +64,15 @@ struct State {
 
 impl State {
     async fn new(args: &Args) -> anyhow::Result<Self> {
-        let instance = Instance::new(&InstanceDescriptor {
+        let instance = Instance::new(InstanceDescriptor {
             backends: Backends::from_env().unwrap_or_default(),
             ..default!()
         });
         let adapter = instance.request_adapter(&default!()).await?;
         let (device, queue) = adapter
             .request_device(&DeviceDescriptor {
-                required_features: Features::EXPERIMENTAL_PASSTHROUGH_SHADERS,
-                experimental_features: unsafe { ExperimentalFeatures::enabled() },
+                required_features: Features::PASSTHROUGH_SHADERS,
+                experimental_features: unsafe { ExperimentalFeatures::disabled() },
                 ..default!()
             })
             .await?;
@@ -84,22 +84,19 @@ impl State {
         // let mut desc = include_spirv_raw!("../../shader.spv");
         // desc.entry_point = "main".into();
 
-        // let desc = include_wgsl!("../../sha256-miner-d32.wgsl");
-
-        let desc = ShaderModuleDescriptorPassthrough {
-            entry_point: "main".to_string(),
-            label: None,
-            num_workgroups: (256, 0, 0),
-            runtime_checks: Default::default(),
-            spirv: None,
-            dxil: Some(Cow::Borrowed(include_bytes!("../../shader.dxil"))),
-            msl: None,
-            hlsl: None,
-            glsl: None,
-            wgsl: None,
-        };
-        let shader_module = unsafe { device.create_shader_module_passthrough(desc) };
-        // let shader_module = device.create_shader_module(desc);
+        // let desc = ShaderModuleDescriptorPassthrough {
+        //     label: None,
+        //     num_workgroups: (256, 1, 1),
+        //     spirv: None,
+        //     dxil: Some(Cow::Borrowed(include_bytes!("../../shader.dxil"))),
+        //     msl: None,
+        //     hlsl: None,
+        //     glsl: None,
+        //     wgsl: None,
+        //     metallib: None,
+        // };
+        // let shader_module = unsafe { device.create_shader_module_passthrough(desc) };
+        let shader_module = device.create_shader_module(include_wgsl!("../../sha256-miner-d32.wgsl"));
 
         let bind_group_layout = device.create_bind_group_layout(&BindGroupLayoutDescriptor {
             label: None,
@@ -129,7 +126,7 @@ impl State {
 
         let pipeline_layout = device.create_pipeline_layout(&PipelineLayoutDescriptor {
             label: None,
-            bind_group_layouts: &[&bind_group_layout],
+            bind_group_layouts: &[Some(&bind_group_layout)],
             immediate_size: 0,
         });
         let pipeline = device.create_compute_pipeline(&ComputePipelineDescriptor {
