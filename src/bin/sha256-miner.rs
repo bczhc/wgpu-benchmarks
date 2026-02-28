@@ -1,20 +1,13 @@
 #![feature(decl_macro)]
 
 use anyhow::anyhow;
-use bytemuck::{cast_slice, cast_slice_mut};
+use bytemuck::{bytes_of, cast_slice, cast_slice_mut};
 use std::borrow::Cow;
 use std::process::exit;
 use std::time::Instant;
 use tokio::sync::oneshot;
 use wgpu::wgt::PollType;
-use wgpu::{
-    include_spirv_raw, include_wgsl, Backends, BindGroup, BindGroupDescriptor,
-    BindGroupEntry, BindGroupLayoutDescriptor, BindGroupLayoutEntry, BindingResource, BindingType, Buffer,
-    BufferBinding, BufferBindingType, BufferDescriptor, BufferUsages, ComputePipeline,
-    ComputePipelineDescriptor, Device, DeviceDescriptor, ExperimentalFeatures, Features, Instance,
-    InstanceDescriptor, MapMode, PipelineCompilationOptions, PipelineLayoutDescriptor,
-    Queue, ShaderModuleDescriptorPassthrough, ShaderStages,
-};
+use wgpu::{include_spirv_raw, include_wgsl, Backends, BindGroup, BindGroupDescriptor, BindGroupEntry, BindGroupLayoutDescriptor, BindGroupLayoutEntry, BindingResource, BindingType, Buffer, BufferBinding, BufferBindingType, BufferDescriptor, BufferUsages, ComputePass, ComputePipeline, ComputePipelineDescriptor, Device, DeviceDescriptor, ExperimentalFeatures, Features, Instance, InstanceDescriptor, MapMode, PipelineCompilationOptions, PipelineLayoutDescriptor, Queue, ShaderModuleDescriptorPassthrough, ShaderStages};
 
 /// Sha256 buffer type the shader uses.
 type FatSha256Buf = [u32; SHA256_BYTES];
@@ -59,7 +52,6 @@ struct State {
     input_buffer: Buffer,
     result_buffer: Buffer,
     map_read_buffer: Buffer,
-    bind_group: BindGroup,
 }
 
 impl State {
@@ -71,8 +63,12 @@ impl State {
         let adapter = instance.request_adapter(&default!()).await?;
         let (device, queue) = adapter
             .request_device(&DeviceDescriptor {
-                required_features: Features::PASSTHROUGH_SHADERS,
+                required_features: Features::PASSTHROUGH_SHADERS | Features::IMMEDIATES,
                 experimental_features: unsafe { ExperimentalFeatures::disabled() },
+                required_limits: wgpu::Limits {
+                    max_immediate_size: 32 * 4,
+                    ..default!()
+                },
                 ..default!()
             })
             .await?;
@@ -84,50 +80,24 @@ impl State {
         // let mut desc = include_spirv_raw!("../../shader.spv");
         // desc.entry_point = "main".into();
 
-        // let desc = ShaderModuleDescriptorPassthrough {
-        //     label: None,
-        //     num_workgroups: (256, 1, 1),
-        //     spirv: None,
-        //     dxil: Some(Cow::Borrowed(include_bytes!("../../shader.dxil"))),
-        //     msl: None,
-        //     hlsl: None,
-        //     glsl: None,
-        //     wgsl: None,
-        //     metallib: None,
-        // };
+        let desc = ShaderModuleDescriptorPassthrough {
+            label: None,
+            num_workgroups: (256, 1, 1),
+            spirv: None,
+            dxil: Some(Cow::Borrowed(include_bytes!("../../shader.dxil"))),
+            msl: None,
+            hlsl: None,
+            glsl: None,
+            wgsl: None,
+            metallib: None,
+        };
         // let shader_module = unsafe { device.create_shader_module_passthrough(desc) };
         let shader_module = device.create_shader_module(include_wgsl!("../../sha256-miner-d32.wgsl"));
 
-        let bind_group_layout = device.create_bind_group_layout(&BindGroupLayoutDescriptor {
-            label: None,
-            entries: &[
-                BindGroupLayoutEntry {
-                    binding: 0,
-                    visibility: ShaderStages::COMPUTE,
-                    ty: BindingType::Buffer {
-                        ty: BufferBindingType::Storage { read_only: true },
-                        has_dynamic_offset: false,
-                        min_binding_size: None,
-                    },
-                    count: None,
-                },
-                BindGroupLayoutEntry {
-                    binding: 1,
-                    visibility: ShaderStages::COMPUTE,
-                    ty: BindingType::Buffer {
-                        ty: BufferBindingType::Storage { read_only: false },
-                        has_dynamic_offset: false,
-                        min_binding_size: None,
-                    },
-                    count: None,
-                },
-            ],
-        });
-
         let pipeline_layout = device.create_pipeline_layout(&PipelineLayoutDescriptor {
             label: None,
-            bind_group_layouts: &[Some(&bind_group_layout)],
-            immediate_size: 0,
+            bind_group_layouts: &[],
+            immediate_size: 128,
         });
         let pipeline = device.create_compute_pipeline(&ComputePipelineDescriptor {
             label: None,
@@ -168,55 +138,31 @@ impl State {
             mapped_at_creation: false,
         });
 
-        let bind_group = device.create_bind_group(&BindGroupDescriptor {
-            label: None,
-            layout: &bind_group_layout,
-            entries: &[
-                BindGroupEntry {
-                    binding: 0,
-                    resource: BindingResource::Buffer(BufferBinding {
-                        buffer: &input_buffer,
-                        offset: 0,
-                        size: None,
-                    }),
-                },
-                BindGroupEntry {
-                    binding: 1,
-                    resource: BindingResource::Buffer(BufferBinding {
-                        buffer: &result_buffer,
-                        offset: 0,
-                        size: None,
-                    }),
-                },
-            ],
-        });
-
         Ok(Self {
             queue,
             device,
             pipeline,
             input_buffer,
-            bind_group,
             result_buffer,
             map_read_buffer,
         })
     }
 
-    fn write_input_data(&self, buf: &[u8]) {
+    fn input_data_to_fat_buf(buf: &[u8]) -> [u32; 32] {
         let mut input_data = [0_u32; INPUT_SIZE];
         for (i, &b) in buf.iter().enumerate() {
             input_data[i] = b as _;
         }
-        self.queue
-            .write_buffer(&self.input_buffer, 0, cast_slice(&input_data));
+        input_data
     }
 
-    fn compute_dispatch(&self, workgroups_x: u32) {
+    fn compute_dispatch(&self, workgroups_x: u32, start: &[u8; INPUT_SIZE]) {
         let mut encoder = self.device.create_command_encoder(&default!());
 
         let mut pass = encoder.begin_compute_pass(&default!());
         pass.set_pipeline(&self.pipeline);
-        pass.set_bind_group(0, &self.bind_group, default!());
+        let fat_buf = Self::input_data_to_fat_buf(start);
+        pass.set_immediates(0, bytes_of(&fat_buf));
         pass.dispatch_workgroups(workgroups_x, 1, 1);
         drop(pass);
 
@@ -339,8 +285,8 @@ async fn main() -> anyhow::Result<()> {
             ((hashes as f64 / compute_start.elapsed().as_secs_f64()).round() as u64)
                 .to_formatted_string(&Locale::en)
         );
-        state.write_input_data(&input_data);
-        state.compute_dispatch(args.dispatch_x);
+        // state.write_input_data(&input_data);
+        state.compute_dispatch(args.dispatch_x, &input_data);
         let hashes_computed = runs_per_dispatch * args.iterations;
         hashes += hashes_computed as u64;
         add_big_int(&mut input_data, hashes_computed);

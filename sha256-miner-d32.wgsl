@@ -19,8 +19,11 @@ struct SHA256_CTX {
      info : u32,
 };
 
-@group(0) @binding(0) var<storage, read> start : array<u32>;
-@group(0) @binding(1) var<storage, read_write> result : array<u32>;
+struct Constants {
+    start: array<u32, 32>,
+}
+
+var<immediate> constants: Constants;
 
 const SHA256_BLOCK_SIZE = 32;
 const INPUT_SIZE = 32;
@@ -200,7 +203,7 @@ fn set_local_input_with_offset(p_data: ptr<function, array<u32, SHA256_BLOCK_SIZ
     var carry = n;
 
     for (var i = 0u; i < 32u; i++) {
-        let sum = start[i] + carry;
+        let sum = constants.start[i] + carry;
         (*p_data)[i] = sum & 255u;
         carry = sum >> 8u;
     }
@@ -208,7 +211,7 @@ fn set_local_input_with_offset(p_data: ptr<function, array<u32, SHA256_BLOCK_SIZ
 
 @compute @workgroup_size(WORKGROUP_SIZE)
 fn main(@builtin(global_invocation_id) global_id : vec3<u32>) {
-    let _r = result[0];
+    // let _r = result[0];
 
     for (var i = 0u; i < ITERATIONS_PER_THREAD; i += 1) {
         let addition = i * RUNS_PER_DISPATCH + global_id.x;
@@ -223,8 +226,7 @@ fn main(@builtin(global_invocation_id) global_id : vec3<u32>) {
 
         if check_difficulty(&buf) {
             for (var j = 0u; j < 32; j += 1) {
-                // result[j] = buf[j];
-                result[j] = this_input[j];
+                // result[j] = this_input[j];
             }
         }
     }
