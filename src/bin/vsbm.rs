@@ -49,11 +49,12 @@ impl ApplicationHandler for App {
         pollster::block_on(async {
             // let size = window.inner_size();
             let size = (1024, 1024);
-            let instance = Instance::new(&InstanceDescriptor {
+            let instance = Instance::new(InstanceDescriptor {
                 backends: Backends::from_env().unwrap_or_default(),
                 flags: InstanceFlags::from_env_or_default(),
                 memory_budget_thresholds: Default::default(),
                 backend_options: Default::default(),
+                display: None,
             });
             let surface = instance.create_surface(Arc::clone(&window)).unwrap();
             let state = State::new(instance, surface, size).await;
