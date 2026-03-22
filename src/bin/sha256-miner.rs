@@ -58,7 +58,10 @@ impl State {
     async fn new(args: &Args) -> anyhow::Result<Self> {
         let instance = Instance::new(InstanceDescriptor {
             backends: Backends::from_env().unwrap_or_default(),
-            ..default!()
+            flags: Default::default(),
+            memory_budget_thresholds: Default::default(),
+            backend_options: Default::default(),
+            display: None,
         });
         let adapter = instance.request_adapter(&default!()).await?;
         let (device, queue) = adapter

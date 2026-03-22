@@ -40,7 +40,7 @@ impl ApplicationHandler for App {
             event_loop
                 .create_window(
                     Window::default_attributes()
-                        .with_resizable(false)
+                        .with_resizable(true)
                         .with_inner_size(PhysicalSize::new(1024, 1024)),
                 )
                 .unwrap(),
@@ -80,11 +80,10 @@ impl ApplicationHandler for App {
                     return;
                 };
 
-                match state.frame(|| w.pre_present_notify()) {
-                    Ok(_) => {}
-                    Err(wgpu::SurfaceError::Lost) => state.resize(state.size),
-                    Err(wgpu::SurfaceError::OutOfMemory) => event_loop.exit(),
-                    Err(e) => eprintln!("{:?}", e),
+                let frame_success = state.frame(|| w.pre_present_notify());
+                if !frame_success {
+                    eprintln!("Reconfiguring the surface...");
+                    state.configure_surface();
                 }
                 self.max_frame -= 1;
                 if self.max_frame == 0 {
@@ -128,9 +127,7 @@ pub fn main() {
 
 mod render {
     use bytemuck::{bytes_of, Pod, Zeroable};
-    use wgpu::{
-        include_wgsl, Instance, LoadOpDontCare, PipelineCompilationOptions, Surface, TextureFormat,
-    };
+    use wgpu::{include_wgsl, CurrentSurfaceTexture, Instance, LoadOpDontCare, PipelineCompilationOptions, Surface, TextureFormat};
     use wgpu_benchmarks::default;
 
     #[repr(C)]
@@ -182,7 +179,7 @@ mod render {
                 width: self.size.0,
                 height: self.size.1,
                 desired_maximum_frame_latency: 2,
-                present_mode: wgpu::PresentMode::Immediate,
+                present_mode: wgpu::PresentMode::Fifo,
             };
             self.surface.configure(&self.device, &surface_config);
         }
@@ -320,10 +317,15 @@ mod render {
         pub fn frame(
             &mut self,
             before_submit_callback: impl FnOnce(),
-        ) -> Result<(), wgpu::SurfaceError> {
+        ) -> bool {
             self.update();
 
-            let surface_texture = self.surface.get_current_texture()?;
+            let surface_texture = match self.surface.get_current_texture() {
+                CurrentSurfaceTexture::Success(x) => x,
+                _ => {
+                    return false;
+                }
+            };
 
             let texture_view = surface_texture
                 .texture
@@ -365,7 +367,7 @@ mod render {
             before_submit_callback();
             self.queue.submit([command_buffer]);
             surface_texture.present();
-            Ok(())
+            true
         }
     }
 }
