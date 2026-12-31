@@ -38,13 +38,14 @@ use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::keyboard::{KeyCode, PhysicalKey};
 use winit::window::{Window, WindowId};
 
-const BASE_WGSL: &str = include_str!("../vsbm.wgsl");
+const BASE_WGSL: &str = include_str!("../vsbm/shaders/vsbm.wgsl");
 
-const SLANG_VS_SPV: &[u8] = include_bytes!("../vsbm/vsbm_vs.spv");
-const SLANG_FS_ORIG_SPV: &[u8] = include_bytes!("../vsbm/vsbm_fs_orig.spv");
-const SLANG_FS_FAST_TRIG_SPV: &[u8] = include_bytes!("../vsbm/vsbm_fs_fast_trig.spv");
-const SLANG_FS_ALGEBRAIC_SPV: &[u8] = include_bytes!("../vsbm/vsbm_fs_algebraic.spv");
-const SLANG_FS_ALGEBRAIC_OPT_SPV: &[u8] = include_bytes!("../vsbm/vsbm_fs_algebraic_opt.spv");
+const SLANG_VS_SPV: &[u8] = include_bytes!("../vsbm/shaders/vsbm_vs.spv");
+const SLANG_FS_ORIG_SPV: &[u8] = include_bytes!("../vsbm/shaders/vsbm_fs_orig.spv");
+const SLANG_FS_FAST_TRIG_SPV: &[u8] = include_bytes!("../vsbm/shaders/vsbm_fs_fast_trig.spv");
+const SLANG_FS_ALGEBRAIC_SPV: &[u8] = include_bytes!("../vsbm/shaders/vsbm_fs_algebraic.spv");
+const SLANG_FS_ALGEBRAIC_OPT_SPV: &[u8] =
+    include_bytes!("../vsbm/shaders/vsbm_fs_algebraic_opt.spv");
 
 const FAST_TRIG_HELPERS: &str = r#"
 fn fast_atan2(y: f32, x: f32) -> f32 {

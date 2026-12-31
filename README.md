@@ -91,7 +91,7 @@ cargo run --release --bin sha256-miner-opt -- --difficulty 32 --unchecked
 Only needed if you modify `.slang` sources. Requires `slangc` (e.g. `shader-slang`) and optionally `spirv-opt` / `spirv-val` (`spirv-tools`):
 
 ```bash
-./src/vsbm/compile-slang.sh
+./src/vsbm/shaders/compile-slang.sh
 ./src/p2wpkh_vanity/shaders/compile-slang.sh
 ./src/kaprekar/shaders/compile-slang.sh
 ```
@@ -103,11 +103,12 @@ Only needed if you modify `.slang` sources. Requires `slangc` (e.g. `shader-slan
 ```text
 src/
 ├── lib.rs
-├── vsbm.wgsl                       # Original WGSL VSBM shader
 ├── vsbm/
-│   ├── vsbm.slang                  # Slang VSBM shaders (4 fragment kernels + vertex)
-│   ├── compile-slang.sh
-│   └── vsbm_*.spv                  # Precompiled Vulkan SPIR-V 1.5
+│   └── shaders/
+│       ├── vsbm.wgsl               # Original WGSL VSBM shader
+│       ├── vsbm.slang              # Slang VSBM shaders (4 fragment kernels + vertex)
+│       ├── compile-slang.sh
+│       └── vsbm_*.spv              # Precompiled Vulkan SPIR-V 1.5
 ├── p2wpkh_vanity/
 │   ├── mod.rs, crypto.rs, pattern.rs, gpu.rs
 │   └── shaders/
@@ -124,7 +125,10 @@ src/
 │       ├── kaprekar_u64.wgsl, kaprekar_u128.wgsl
 │       ├── compile-slang.sh
 │       └── kaprekar_u64.spv, kaprekar_u128.spv
-├── sha256-miner.wgsl
+├── sha256_miner/
+│   └── shaders/
+│       ├── sha256-miner.wgsl
+│       └── sha256-miner-d32.wgsl
 └── bin/
     ├── vsbm.rs, vsbm-opt.rs
     ├── p2wpkh-vanity.rs

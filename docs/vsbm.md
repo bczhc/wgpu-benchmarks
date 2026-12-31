@@ -2,9 +2,9 @@
 
 GPU fragment-shader benchmark ported from [cznull.github.io/vsbm](https://cznull.github.io/vsbm), raymarching a power-8 Mandelbulb fractal across 1,000 steps per pixel with bisection and golden-section root refinement plus finite-difference surface normals.
 
-- **Original baseline**: [src/bin/vsbm.rs](../src/bin/vsbm.rs) + [src/vsbm.wgsl](../src/vsbm.wgsl)
-- **Optimized WGSL + Slang benchmark**: [src/bin/vsbm-opt.rs](../src/bin/vsbm-opt.rs) + [src/vsbm/vsbm.slang](../src/vsbm/vsbm.slang)
-- **Slang build script**: [src/vsbm/compile-slang.sh](../src/vsbm/compile-slang.sh)
+- **Original baseline**: [src/bin/vsbm.rs](../src/bin/vsbm.rs) + [src/vsbm/shaders/vsbm.wgsl](../src/vsbm/shaders/vsbm.wgsl)
+- **Optimized WGSL + Slang benchmark**: [src/bin/vsbm-opt.rs](../src/bin/vsbm-opt.rs) + [src/vsbm/shaders/vsbm.slang](../src/vsbm/shaders/vsbm.slang)
+- **Slang build script**: [src/vsbm/shaders/compile-slang.sh](../src/vsbm/shaders/compile-slang.sh)
 
 ---
 

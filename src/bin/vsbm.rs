@@ -68,13 +68,13 @@ impl ApplicationHandler for App {
     fn window_event(
         &mut self,
         event_loop: &ActiveEventLoop,
-        window_id: WindowId,
+        _window_id: WindowId,
         event: WindowEvent,
     ) {
         let state = self.state.as_mut().unwrap();
         match event {
             WindowEvent::CloseRequested => event_loop.exit(),
-            WindowEvent::Resized(physical_size) => state.resize((1024, 1024)),
+            WindowEvent::Resized(_physical_size) => state.resize((1024, 1024)),
             WindowEvent::RedrawRequested => {
                 let Some(w) = &self.window else {
                     return;
@@ -157,6 +157,7 @@ mod render {
         immediates: Immediates,
     }
 
+    #[allow(dead_code)]
     pub struct Config {
         pub kernel_iterations: u32,
     }
@@ -211,7 +212,7 @@ mod render {
                 texture_format = surface_caps.formats[0].remove_srgb_suffix();
             }
 
-            let shader = device.create_shader_module(include_wgsl!("../vsbm.wgsl"));
+            let shader = device.create_shader_module(include_wgsl!("../vsbm/shaders/vsbm.wgsl"));
             // let shader = device.create_shader_module(include_spirv!("../a.spv"));
             // let shader_vs = device.create_shader_module(include_spirv!("../vs.spv"));
             // let shader_fs = device.create_shader_module(include_spirv!("../fs.spv"));

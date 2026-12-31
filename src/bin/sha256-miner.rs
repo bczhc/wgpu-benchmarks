@@ -2,12 +2,15 @@
 
 use anyhow::anyhow;
 use bytemuck::{bytes_of, cast_slice, cast_slice_mut};
-use std::borrow::Cow;
 use std::process::exit;
 use std::time::Instant;
 use tokio::sync::oneshot;
 use wgpu::wgt::PollType;
-use wgpu::{include_spirv_raw, include_wgsl, Backends, BindGroup, BindGroupDescriptor, BindGroupEntry, BindGroupLayoutDescriptor, BindGroupLayoutEntry, BindingResource, BindingType, Buffer, BufferBinding, BufferBindingType, BufferDescriptor, BufferUsages, ComputePass, ComputePipeline, ComputePipelineDescriptor, Device, DeviceDescriptor, ExperimentalFeatures, Features, Instance, InstanceDescriptor, MapMode, PipelineCompilationOptions, PipelineLayoutDescriptor, Queue, ShaderModuleDescriptorPassthrough, ShaderStages};
+use wgpu::{
+    include_wgsl, Backends, Buffer, BufferDescriptor, BufferUsages, ComputePipeline,
+    ComputePipelineDescriptor, Device, DeviceDescriptor, Features, Instance, InstanceDescriptor,
+    MapMode, PipelineCompilationOptions, PipelineLayoutDescriptor, Queue,
+};
 
 /// Sha256 buffer type the shader uses.
 type FatSha256Buf = [u32; SHA256_BYTES];
@@ -49,13 +52,12 @@ struct State {
     device: Device,
     queue: Queue,
     pipeline: ComputePipeline,
-    input_buffer: Buffer,
     result_buffer: Buffer,
     map_read_buffer: Buffer,
 }
 
 impl State {
-    async fn new(args: &Args) -> anyhow::Result<Self> {
+    async fn new(_args: &Args) -> anyhow::Result<Self> {
         let instance = Instance::new(InstanceDescriptor {
             backends: Backends::from_env().unwrap_or_default(),
             flags: Default::default(),
@@ -66,8 +68,7 @@ impl State {
         let adapter = instance.request_adapter(&default!()).await?;
         let (device, queue) = adapter
             .request_device(&DeviceDescriptor {
-                required_features: Features::PASSTHROUGH_SHADERS | Features::IMMEDIATES,
-                experimental_features: unsafe { ExperimentalFeatures::disabled() },
+                required_features: Features::IMMEDIATES,
                 required_limits: wgpu::Limits {
                     max_immediate_size: 32 * 4,
                     ..default!()
@@ -76,26 +77,8 @@ impl State {
             })
             .await?;
 
-        // let shader_module = device.create_shader_module(ShaderModuleDescriptor {
-        //     label: None,
-        //     source: ShaderSource::Wgsl(wgsl_source(args.difficulty).into()),
-        // });
-        // let mut desc = include_spirv_raw!("../../shader.spv");
-        // desc.entry_point = "main".into();
-
-        let desc = ShaderModuleDescriptorPassthrough {
-            label: None,
-            num_workgroups: (256, 1, 1),
-            spirv: None,
-            dxil: Some(Cow::Borrowed(include_bytes!("../../shader.dxil"))),
-            msl: None,
-            hlsl: None,
-            glsl: None,
-            wgsl: None,
-            metallib: None,
-        };
-        // let shader_module = unsafe { device.create_shader_module_passthrough(desc) };
-        let shader_module = device.create_shader_module(include_wgsl!("../../sha256-miner-d32.wgsl"));
+        let shader_module =
+            device.create_shader_module(include_wgsl!("../sha256_miner/shaders/sha256-miner-d32.wgsl"));
 
         let pipeline_layout = device.create_pipeline_layout(&PipelineLayoutDescriptor {
             label: None,
@@ -122,12 +105,6 @@ impl State {
             cache: None,
         });
 
-        let input_buffer = device.create_buffer(&BufferDescriptor {
-            label: None,
-            size: INPUT_SIZE as u64 * 4,
-            usage: BufferUsages::STORAGE | BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
         let result_buffer = device.create_buffer(&BufferDescriptor {
             label: None,
             size: BLOCK_BUFFER_IN_SHADER,
@@ -145,7 +122,6 @@ impl State {
             queue,
             device,
             pipeline,
-            input_buffer,
             result_buffer,
             map_read_buffer,
         })
@@ -214,6 +190,7 @@ fn convert_fat_buf(buf: &FatSha256Buf) -> [u8; SHA256_BYTES] {
     buf.map(|x| x as u8)
 }
 
+#[allow(dead_code)]
 fn generate_check_difficulty_wgsl(difficulty_bits: u32) -> String {
     let mut conditions = Vec::new();
 
@@ -244,8 +221,9 @@ fn check_difficulty(buf: ptr<function, array<u32, SHA256_BLOCK_SIZE>>) -> bool {
     )
 }
 
+#[allow(dead_code)]
 fn wgsl_source(difficulty_bits: u32) -> String {
-    let mut source = include_str!("../sha256-miner.wgsl")
+    let mut source = include_str!("../sha256_miner/shaders/sha256-miner.wgsl")
         .lines()
         .collect::<Vec<_>>();
     source.remove(0);

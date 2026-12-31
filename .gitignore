@@ -1,2 +1,4 @@
 /target
 /.idea/
+*.tmp
+vkd3d-proton.cache*
