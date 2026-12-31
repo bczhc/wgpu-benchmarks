@@ -19,6 +19,20 @@ pub const HASH_BECH32_WGSL: &str = include_str!("shaders/hash_bech32.wgsl");
 pub const INIT_POINTS_WGSL: &str = include_str!("shaders/init_points.wgsl");
 pub const SEARCH_WGSL: &str = include_str!("shaders/search.wgsl");
 
+pub const SLANG_INIT_SPV: &[u8] = include_bytes!("shaders/init_points.spv");
+pub const SLANG_SEARCH_SPV: &[u8] = include_bytes!("shaders/search.spv");
+
+/// Shader compilation backend.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum ShaderBackend {
+    /// WGSL via naga (auto-uses SHADER_INT64 u64 arithmetic when supported, otherwise u32).
+    Wgsl,
+    /// Pure 32-bit WGSL fallback (for testing or GPUs without SHADER_INT64).
+    WgslU32,
+    /// Precompiled Slang -> SPIR-V loaded via wgpu PASSTHROUGH_SHADERS (Vulkan).
+    Slang,
+}
+
 #[repr(C)]
 #[derive(Copy, Clone, Debug, Default, Pod, Zeroable)]
 struct InitParams {
@@ -92,6 +106,7 @@ pub struct GpuAdapterInfo {
     pub device_type: wgpu::DeviceType,
     pub driver: String,
     pub supports_int64: bool,
+    pub supports_passthrough: bool,
 }
 
 fn create_instance() -> wgpu::Instance {
@@ -107,14 +122,15 @@ pub fn list_gpus() -> Vec<GpuAdapterInfo> {
         .enumerate()
         .map(|(index, a)| {
             let info = a.get_info();
-            let supports_int64 = a.features().contains(wgpu::Features::SHADER_INT64);
+            let features = a.features();
             GpuAdapterInfo {
                 index,
                 name: info.name,
                 backend: format!("{:?}", info.backend),
                 device_type: info.device_type,
                 driver: format!("{} ({})", info.driver, info.driver_info),
-                supports_int64,
+                supports_int64: features.contains(wgpu::Features::SHADER_INT64),
+                supports_passthrough: features.contains(wgpu::Features::PASSTHROUGH_SHADERS),
             }
         })
         .collect()
@@ -160,20 +176,48 @@ pub fn select_adapter(gpu_index: Option<usize>) -> Result<(wgpu::Adapter, GpuAda
 
     let adapter = adapters.into_iter().nth(chosen_idx).unwrap();
     let info = adapter.get_info();
-    let supports_int64 = adapter.features().contains(wgpu::Features::SHADER_INT64);
+    let features = adapter.features();
     let summary = GpuAdapterInfo {
         index: chosen_idx,
         name: info.name,
         backend: format!("{:?}", info.backend),
         device_type: info.device_type,
         driver: format!("{} ({})", info.driver, info.driver_info),
-        supports_int64,
+        supports_int64: features.contains(wgpu::Features::SHADER_INT64),
+        supports_passthrough: features.contains(wgpu::Features::PASSTHROUGH_SHADERS),
     };
     Ok((adapter, summary))
 }
 
+fn storage_bgl_entry(binding: u32, read_only: bool) -> wgpu::BindGroupLayoutEntry {
+    wgpu::BindGroupLayoutEntry {
+        binding,
+        visibility: wgpu::ShaderStages::COMPUTE,
+        ty: wgpu::BindingType::Buffer {
+            ty: wgpu::BufferBindingType::Storage { read_only },
+            has_dynamic_offset: false,
+            min_binding_size: None,
+        },
+        count: None,
+    }
+}
+
+fn uniform_bgl_entry(binding: u32) -> wgpu::BindGroupLayoutEntry {
+    wgpu::BindGroupLayoutEntry {
+        binding,
+        visibility: wgpu::ShaderStages::COMPUTE,
+        ty: wgpu::BindingType::Buffer {
+            ty: wgpu::BufferBindingType::Uniform,
+            has_dynamic_offset: false,
+            min_binding_size: None,
+        },
+        count: None,
+    }
+}
+
 pub struct VanityGpuEngine {
     pub adapter_info: GpuAdapterInfo,
+    pub shader_backend: ShaderBackend,
     pub using_int64: bool,
     pub device: wgpu::Device,
     pub queue: wgpu::Queue,
@@ -200,7 +244,14 @@ impl VanityGpuEngine {
         bech32_init: u32,
         gpu_patterns: &[GpuPatternSpec],
     ) -> Result<Self, String> {
-        Self::new_with_options(gpu_index, num_workgroups, base_key, bech32_init, gpu_patterns, false)
+        Self::new_with_backend(
+            gpu_index,
+            num_workgroups,
+            base_key,
+            bech32_init,
+            gpu_patterns,
+            ShaderBackend::Wgsl,
+        )
     }
 
     pub fn new_with_options(
@@ -210,6 +261,29 @@ impl VanityGpuEngine {
         bech32_init: u32,
         gpu_patterns: &[GpuPatternSpec],
         force_u32: bool,
+    ) -> Result<Self, String> {
+        let backend = if force_u32 {
+            ShaderBackend::WgslU32
+        } else {
+            ShaderBackend::Wgsl
+        };
+        Self::new_with_backend(
+            gpu_index,
+            num_workgroups,
+            base_key,
+            bech32_init,
+            gpu_patterns,
+            backend,
+        )
+    }
+
+    pub fn new_with_backend(
+        gpu_index: Option<usize>,
+        num_workgroups: u32,
+        base_key: &SecretKey,
+        bech32_init: u32,
+        gpu_patterns: &[GpuPatternSpec],
+        shader_backend: ShaderBackend,
     ) -> Result<Self, String> {
         if num_workgroups == 0 {
             return Err("num_workgroups must be >= 1".to_string());
@@ -222,11 +296,41 @@ impl VanityGpuEngine {
         }
 
         let (adapter, adapter_info) = select_adapter(gpu_index)?;
-        let use_int64 = !force_u32 && adapter_info.supports_int64;
-        let required_features = if use_int64 {
-            wgpu::Features::SHADER_INT64
-        } else {
-            wgpu::Features::empty()
+
+        let (use_int64, required_features, experimental_features) = match shader_backend {
+            ShaderBackend::Slang => {
+                if !adapter_info.supports_passthrough {
+                    return Err(format!(
+                        "Adapter '{}' ({}) does not support PASSTHROUGH_SHADERS required by Slang SPIR-V backend.",
+                        adapter_info.name, adapter_info.backend
+                    ));
+                }
+                if !adapter_info.supports_int64 {
+                    return Err(format!(
+                        "Adapter '{}' does not support SHADER_INT64 required by Slang SPIR-V shader.",
+                        adapter_info.name
+                    ));
+                }
+                (
+                    true,
+                    wgpu::Features::PASSTHROUGH_SHADERS | wgpu::Features::SHADER_INT64,
+                    unsafe { wgpu::ExperimentalFeatures::enabled() },
+                )
+            }
+            ShaderBackend::Wgsl => {
+                let int64 = adapter_info.supports_int64;
+                let feats = if int64 {
+                    wgpu::Features::SHADER_INT64
+                } else {
+                    wgpu::Features::empty()
+                };
+                (int64, feats, wgpu::ExperimentalFeatures::disabled())
+            }
+            ShaderBackend::WgslU32 => (
+                false,
+                wgpu::Features::empty(),
+                wgpu::ExperimentalFeatures::disabled(),
+            ),
         };
 
         let num_threads = num_workgroups
@@ -261,56 +365,120 @@ impl VanityGpuEngine {
             label: Some("p2wpkh-vanity-device"),
             required_features,
             required_limits,
-            experimental_features: wgpu::ExperimentalFeatures::disabled(),
+            experimental_features,
             memory_hints: wgpu::MemoryHints::Performance,
             trace: wgpu::Trace::Off,
         }))
         .map_err(|e| format!("Failed to request GPU device: {e}"))?;
 
-        let secp_wgsl = if use_int64 {
-            SECP256K1_U64_WGSL
-        } else {
-            SECP256K1_U32_WGSL
+        // Explicit bind group & pipeline layouts (required for SPIR-V passthrough and identical for WGSL)
+        let init_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("init_bgl"),
+            entries: &[
+                storage_bgl_entry(0, true),
+                storage_bgl_entry(1, true),
+                storage_bgl_entry(2, false),
+            ],
+        });
+        let init_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("init_pl"),
+            bind_group_layouts: &[Some(&init_bgl)],
+            immediate_size: 0,
+        });
+
+        let search_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("search_bgl"),
+            entries: &[
+                uniform_bgl_entry(0),
+                storage_bgl_entry(1, true),
+                storage_bgl_entry(2, false),
+                storage_bgl_entry(3, false),
+                storage_bgl_entry(4, false),
+            ],
+        });
+        let search_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("search_pl"),
+            bind_group_layouts: &[Some(&search_bgl)],
+            immediate_size: 0,
+        });
+
+        let (init_module, search_module) = match shader_backend {
+            ShaderBackend::Slang => {
+                let init_words = wgpu::util::make_spirv_raw(SLANG_INIT_SPV);
+                let search_words = wgpu::util::make_spirv_raw(SLANG_SEARCH_SPV);
+                let init_mod = unsafe {
+                    device.create_shader_module_passthrough(
+                        wgpu::ShaderModuleDescriptorPassthrough {
+                            label: Some("init_points_slang_spv"),
+                            num_workgroups: (WORKGROUP_SIZE, 1, 1),
+                            spirv: Some(init_words),
+                            dxil: None,
+                            msl: None,
+                            hlsl: None,
+                            glsl: None,
+                            wgsl: None,
+                            metallib: None,
+                        },
+                    )
+                };
+                let search_mod = unsafe {
+                    device.create_shader_module_passthrough(
+                        wgpu::ShaderModuleDescriptorPassthrough {
+                            label: Some("search_slang_spv"),
+                            num_workgroups: (WORKGROUP_SIZE, 1, 1),
+                            spirv: Some(search_words),
+                            dxil: None,
+                            msl: None,
+                            hlsl: None,
+                            glsl: None,
+                            wgsl: None,
+                            metallib: None,
+                        },
+                    )
+                };
+                (init_mod, search_mod)
+            }
+            ShaderBackend::Wgsl | ShaderBackend::WgslU32 => {
+                let secp_wgsl = if use_int64 {
+                    SECP256K1_U64_WGSL
+                } else {
+                    SECP256K1_U32_WGSL
+                };
+                let init_src = format!("{secp_wgsl}\n{INIT_POINTS_WGSL}");
+                let init_mod = unsafe {
+                    device.create_shader_module_trusted(
+                        wgpu::ShaderModuleDescriptor {
+                            label: Some("init_points_shader"),
+                            source: wgpu::ShaderSource::Wgsl(init_src.into()),
+                        },
+                        wgpu::ShaderRuntimeChecks::unchecked(),
+                    )
+                };
+                let search_src = format!("{secp_wgsl}\n{HASH_BECH32_WGSL}\n{SEARCH_WGSL}");
+                let search_mod = unsafe {
+                    device.create_shader_module_trusted(
+                        wgpu::ShaderModuleDescriptor {
+                            label: Some("search_shader"),
+                            source: wgpu::ShaderSource::Wgsl(search_src.into()),
+                        },
+                        wgpu::ShaderRuntimeChecks::unchecked(),
+                    )
+                };
+                (init_mod, search_mod)
+            }
         };
 
-        // SAFETY: Every array/buffer access and loop bound in init_points.wgsl and search.wgsl
-        // is strictly bounded by validated host buffer sizes (num_threads <= 2^STRIDE_BITS,
-        // g_table len = BATCH_M + 1, scratch_prods len = (BATCH_M + 1) * num_threads,
-        // hits len = MAX_HITS, patterns len = MAX_PATTERNS). Removing runtime bounds checks
-        // and loop bounding avoids wgpu Vulkan overhead (see gfx-rs/wgpu#9020).
-        let init_src = format!("{secp_wgsl}\n{INIT_POINTS_WGSL}");
-        let init_module = unsafe {
-            device.create_shader_module_trusted(
-                wgpu::ShaderModuleDescriptor {
-                    label: Some("init_points_shader"),
-                    source: wgpu::ShaderSource::Wgsl(init_src.into()),
-                },
-                wgpu::ShaderRuntimeChecks::unchecked(),
-            )
-        };
         let init_pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
             label: Some("init_points_pipeline"),
-            layout: None,
+            layout: Some(&init_pl),
             module: &init_module,
             entry_point: Some("init_points"),
             compilation_options: Default::default(),
             cache: None,
         });
-
-        // Build search shader module & pipeline
-        let search_src = format!("{secp_wgsl}\n{HASH_BECH32_WGSL}\n{SEARCH_WGSL}");
-        let search_module = unsafe {
-            device.create_shader_module_trusted(
-                wgpu::ShaderModuleDescriptor {
-                    label: Some("search_shader"),
-                    source: wgpu::ShaderSource::Wgsl(search_src.into()),
-                },
-                wgpu::ShaderRuntimeChecks::unchecked(),
-            )
-        };
         let search_pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
             label: Some("search_pipeline"),
-            layout: None,
+            layout: Some(&search_pl),
             module: &search_module,
             entry_point: Some("search_main"),
             compilation_options: Default::default(),
@@ -354,7 +522,7 @@ impl VanityGpuEngine {
 
         let init_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("init_bind_group"),
-            layout: &init_pipeline.get_bind_group_layout(0),
+            layout: &init_bgl,
             entries: &[
                 wgpu::BindGroupEntry {
                     binding: 0,
@@ -439,7 +607,7 @@ impl VanityGpuEngine {
 
         let search_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("search_bind_group"),
-            layout: &search_pipeline.get_bind_group_layout(0),
+            layout: &search_bgl,
             entries: &[
                 wgpu::BindGroupEntry {
                     binding: 0,
@@ -466,6 +634,7 @@ impl VanityGpuEngine {
 
         Ok(Self {
             adapter_info,
+            shader_backend,
             using_int64: use_int64,
             device,
             queue,
@@ -485,7 +654,6 @@ impl VanityGpuEngine {
         })
     }
 
-    /// Update active patterns and Bech32 init state without recompiling pipelines (fast for tests/multi-runs).
     pub fn set_patterns(&mut self, bech32_init: u32, gpu_patterns: &[GpuPatternSpec]) -> Result<(), String> {
         if gpu_patterns.is_empty() || gpu_patterns.len() > MAX_GPU_PATTERNS {
             return Err("Invalid gpu_patterns count".to_string());
@@ -504,13 +672,10 @@ impl VanityGpuEngine {
         Ok(())
     }
 
-    /// Keys checked across all GPU threads per single batch step (`steps_per_dispatch = 1`).
     pub fn keys_per_step(&self) -> u64 {
         (self.num_threads as u64) * KEYS_PER_BATCH_PER_THREAD
     }
 
-    /// Execute `steps_per_dispatch` batch-inversion iterations across all GPU threads
-    /// and return any candidate matches found.
     pub fn dispatch_steps(&mut self, steps_per_dispatch: u32) -> Result<(Vec<GpuHit>, u32), String> {
         let params = SearchParams {
             batch_start_lo: (self.batch_index & 0xFFFF_FFFF) as u32,
@@ -571,7 +736,6 @@ impl VanityGpuEngine {
         Ok((hits, total_count))
     }
 
-    /// Read the first `count` affine points currently stored on the GPU (for testing/verification).
     pub fn read_points(&self, count: usize) -> Result<Vec<AffinePoint>, String> {
         let count = count.min(self.num_threads as usize);
         let byte_len = (count * std::mem::size_of::<AffinePoint>()) as u64;

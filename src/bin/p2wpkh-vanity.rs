@@ -13,8 +13,25 @@ use wgpu_benchmarks::p2wpkh_vanity::crypto::{
     bech32_init_state, network_hrp, random_secret_key, reconstruct_and_verify,
     secret_key_from_hex, VerifiedMatch,
 };
-use wgpu_benchmarks::p2wpkh_vanity::gpu::{VanityGpuEngine, list_gpus, WORKGROUP_SIZE};
+use wgpu_benchmarks::p2wpkh_vanity::gpu::{ShaderBackend, VanityGpuEngine, list_gpus, WORKGROUP_SIZE};
 use wgpu_benchmarks::p2wpkh_vanity::pattern::{CompiledPattern, GpuPatternSpec, MAX_GPU_PATTERNS, MatchMode};
+
+#[derive(Copy, Clone, Debug, ValueEnum)]
+enum CliShaderBackend {
+    Wgsl,
+    Slang,
+    WgslU32,
+}
+
+impl From<CliShaderBackend> for ShaderBackend {
+    fn from(b: CliShaderBackend) -> Self {
+        match b {
+            CliShaderBackend::Wgsl => ShaderBackend::Wgsl,
+            CliShaderBackend::Slang => ShaderBackend::Slang,
+            CliShaderBackend::WgslU32 => ShaderBackend::WgslU32,
+        }
+    }
+}
 
 #[derive(Copy, Clone, Debug, ValueEnum)]
 enum CliNetwork {
@@ -73,6 +90,10 @@ struct Cli {
     /// Select a specific GPU adapter index (see --list-gpus)
     #[arg(long)]
     gpu: Option<usize>,
+
+    /// Select shader backend: wgsl (naga), slang (SPIR-V passthrough), or wgsl-u32
+    #[arg(long, value_enum, default_value_t = CliShaderBackend::Wgsl)]
+    shader: CliShaderBackend,
 
     /// Number of GPU compute workgroups (each workgroup has 128 threads)
     #[arg(short = 'w', long, default_value_t = 512)]
@@ -185,8 +206,8 @@ fn main() {
             println!("Available wgpu GPU adapters:");
             for g in gpus {
                 println!(
-                    "  [{}] {} | {:?} | {} | int64={} | {}",
-                    g.index, g.name, g.device_type, g.backend, g.supports_int64, g.driver
+                    "  [{}] {} | {:?} | {} | int64={} | passthrough={} | {}",
+                    g.index, g.name, g.device_type, g.backend, g.supports_int64, g.supports_passthrough, g.driver
                 );
             }
         }
@@ -259,12 +280,13 @@ fn main() {
     };
 
     let init_t0 = Instant::now();
-    let mut engine = match VanityGpuEngine::new(
+    let mut engine = match VanityGpuEngine::new_with_backend(
         cli.gpu,
         cli.workgroups,
         &base_key,
         bech32_init,
         &gpu_specs,
+        cli.shader.into(),
     ) {
         Ok(e) => e,
         Err(e) => {
@@ -274,13 +296,19 @@ fn main() {
     };
     let init_ms = init_t0.elapsed().as_secs_f64() * 1000.0;
 
+    let shader_label = match engine.shader_backend {
+        ShaderBackend::Slang => "slang-spv",
+        ShaderBackend::Wgsl if engine.using_int64 => "wgsl-u64",
+        ShaderBackend::Wgsl | ShaderBackend::WgslU32 => "wgsl-u32",
+    };
+
     println!(
         "GPU: [{}] {} ({:?}, {}, {}) | initialized in {:.1}ms",
         engine.adapter_info.index,
         engine.adapter_info.name,
         engine.adapter_info.device_type,
         engine.adapter_info.backend,
-        if engine.using_int64 { "u64-mul" } else { "u32-mul" },
+        shader_label,
         init_ms
     );
     println!(

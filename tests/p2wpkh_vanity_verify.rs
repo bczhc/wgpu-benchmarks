@@ -7,7 +7,7 @@ use wgpu_benchmarks::p2wpkh_vanity::crypto::{
     AffinePoint, BATCH_M, STEP_SCALAR, THREAD_STRIDE, bech32_init_state, network_hrp,
     reconstruct_and_verify, scalar_from_u128, secret_key_add_i128, secret_key_from_hex,
 };
-use wgpu_benchmarks::p2wpkh_vanity::gpu::VanityGpuEngine;
+use wgpu_benchmarks::p2wpkh_vanity::gpu::{ShaderBackend, VanityGpuEngine};
 use wgpu_benchmarks::p2wpkh_vanity::pattern::{CompiledPattern, MatchMode};
 
 #[test]
@@ -274,6 +274,102 @@ fn test_gpu_multi_pattern_simultaneous() {
         .collect();
     assert!(found.contains(&t1.address), "Multi-pattern missed t1");
     assert!(found.contains(&t2.address), "Multi-pattern missed t2");
+}
+
+#[test]
+fn test_gpu_slang_spirv_exhaustive_matches_cpu() {
+    let base_key = secret_key_from_hex(
+        "7a9b1c2d3e4f5061728394a5b6c7d8e9f0a1b2c3d4e5f60718293a4b5c6d7e8f",
+    )
+    .unwrap();
+    let network = Network::Bitcoin;
+    let hrp = network_hrp(network);
+    let pat = CompiledPattern::compile("000", MatchMode::Substring, hrp, 0).unwrap();
+
+    let workgroups = 1u32; // 128 threads * 2 steps * 258 keys = 66,048 keys
+    let num_threads = workgroups * 128;
+    let steps = 2u32;
+
+    let mut engine = VanityGpuEngine::new_with_backend(
+        None,
+        workgroups,
+        &base_key,
+        bech32_init_state(hrp),
+        &pat.gpu_specs,
+        ShaderBackend::Slang,
+    )
+    .expect("Slang SPIR-V GPU engine init failed");
+
+    // Verify init_points bit-for-bit first
+    let secp = Secp256k1::new();
+    let init_pts = engine.read_points(128).unwrap();
+    for tid in 0..128u32 {
+        let offset = (tid as u128) * THREAD_STRIDE;
+        let sk = if offset == 0 {
+            base_key
+        } else {
+            base_key.add_tweak(&scalar_from_u128(offset)).unwrap()
+        };
+        let pk = PublicKey::from_secret_key(&secp, &sk);
+        assert_eq!(init_pts[tid as usize], AffinePoint::from_pubkey(&pk), "Slang init_points mismatch at tid={tid}");
+    }
+
+    let (hits, raw_count) = engine.dispatch_steps(steps).unwrap();
+    assert!((raw_count as usize) <= 256);
+
+    let mut gpu_addrs: HashSet<String> = HashSet::new();
+    for h in hits {
+        let m = reconstruct_and_verify(
+            &base_key,
+            network,
+            h.tid,
+            h.batch_step(),
+            h.j_offset,
+            h.parity as u8,
+            h.pattern_idx as usize,
+        )
+        .expect("Slang GPU hit failed CPU verification");
+        assert!(pat.matches_address(&m.address));
+        gpu_addrs.insert(m.address);
+    }
+
+    // Independently compute all 66,048 addresses on CPU
+    let mut cpu_addrs: HashSet<String> = HashSet::new();
+    for tid in 0..num_threads {
+        let tid_off = (tid as u128) * THREAD_STRIDE;
+        let sk_tid = if tid_off == 0 {
+            base_key
+        } else {
+            base_key.add_tweak(&scalar_from_u128(tid_off)).unwrap()
+        };
+        for step in 0..(steps as u64) {
+            let batch_off = (step as u128) * (STEP_SCALAR as u128);
+            let sk_center = if batch_off == 0 {
+                sk_tid
+            } else {
+                sk_tid.add_tweak(&scalar_from_u128(batch_off)).unwrap()
+            };
+            for j in -(BATCH_M as i32)..=(BATCH_M as i32) {
+                let sk_pos = secret_key_add_i128(&sk_center, j as i128).unwrap();
+                for sk in [sk_pos, sk_pos.negate()] {
+                    let pk = PrivateKey::new(sk, network);
+                    let cpk = CompressedPublicKey::from_private_key(&secp, &pk).unwrap();
+                    let addr = Address::p2wpkh(&cpk, network).to_string();
+                    if pat.matches_address(&addr) {
+                        cpu_addrs.insert(addr);
+                    }
+                }
+            }
+        }
+    }
+
+    assert!(cpu_addrs.len() >= 20);
+    assert_eq!(
+        gpu_addrs, cpu_addrs,
+        "Slang GPU and CPU match sets diverged! GPU-only: {:?}, CPU-only: {:?}",
+        gpu_addrs.difference(&cpu_addrs).collect::<Vec<_>>(),
+        cpu_addrs.difference(&gpu_addrs).collect::<Vec<_>>()
+    );
 }
 
 #[test]
