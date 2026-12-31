@@ -5,23 +5,30 @@
 //!    vkd3d's fast-trig approximation and ~2x faster than `GLSL.std.450 Atan2/Acos`).
 //! 2. Optional `ShaderRuntimeChecks::unchecked()` to remove `naga`'s `force_loop_bounding`
 //!    (`uint2` counter inside every raymarch & kernel iteration).
-//! 3. Live mode switching via keys 1-4 (`orig`, `fast-trig`, `algebraic`, `algebraic-unchecked`).
-//! 4. Exact HiDPI physical pixel sizing (`--size 1024` => exact 1024x1024 physical px on fractional
+//! 3. Slang -> Vulkan SPIR-V passthrough backends (`slang-orig`, `slang-fast-trig`,
+//!    `slang-algebraic`, `slang-algebraic-opt` with division-free normalized-rho kernel).
+//! 4. Live mode switching via keys 1-8 in window mode, plus `--headless` / `--bench-all` /
+//!    `--verify` for deterministic offscreen GPU benchmarking and pixel-level verification.
+//! 5. Exact HiDPI physical pixel sizing (`--size 1024` => exact 1024x1024 physical px on fractional
 //!    Wayland scaling) with dynamic canvas resolution passed via immediates.
-//! 5. Drives `Mailbox`/`Immediate` rendering in `about_to_wait` (avoiding winit's Wayland
+//! 6. Drives `Mailbox`/`Immediate` rendering in `about_to_wait` (avoiding winit's Wayland
 //!    `wl_surface.frame` callback quantization) with `CompositeAlphaMode::Opaque`.
 
 use bytemuck::{Pod, Zeroable, bytes_of};
 use clap::{Parser, ValueEnum};
 use std::sync::Arc;
+use std::time::Instant;
 use wgpu::{
-    Backends, ColorTargetState, CommandEncoderDescriptor, CompositeAlphaMode,
-    CurrentSurfaceTexture, DeviceDescriptor, Features, FragmentState, Instance, InstanceDescriptor,
-    InstanceFlags, Limits, LoadOp, LoadOpDontCare, MultisampleState, Operations,
-    PipelineLayoutDescriptor, PresentMode, PrimitiveState, RenderPassColorAttachment,
+    Backends, BufferDescriptor, BufferUsages, ColorTargetState, CommandEncoderDescriptor,
+    CompositeAlphaMode, CurrentSurfaceTexture, DeviceDescriptor, ExperimentalFeatures, Extent3d,
+    Features, FragmentState, Instance, InstanceDescriptor, InstanceFlags, Limits, LoadOp,
+    LoadOpDontCare, MapMode, MultisampleState, Operations, Origin3d, PipelineLayout,
+    PipelineLayoutDescriptor, PollType, PresentMode, PrimitiveState, RenderPassColorAttachment,
     RenderPassDescriptor, RenderPipeline, RenderPipelineDescriptor, RequestAdapterOptions,
-    ShaderModuleDescriptor, ShaderRuntimeChecks, ShaderSource, StoreOp, Surface,
-    SurfaceConfiguration, TextureFormat, TextureUsages, TextureViewDescriptor, VertexState,
+    ShaderModuleDescriptor, ShaderModuleDescriptorPassthrough, ShaderRuntimeChecks, ShaderSource,
+    StoreOp, Surface, SurfaceConfiguration, TexelCopyBufferInfo, TexelCopyBufferLayout,
+    TexelCopyTextureInfo, TextureAspect, TextureDescriptor, TextureDimension, TextureFormat,
+    TextureUsages, TextureViewDescriptor, VertexState,
 };
 use wgpu_benchmarks::FpsStat;
 use winit::application::ApplicationHandler;
@@ -32,6 +39,12 @@ use winit::keyboard::{KeyCode, PhysicalKey};
 use winit::window::{Window, WindowId};
 
 const BASE_WGSL: &str = include_str!("../vsbm.wgsl");
+
+const SLANG_VS_SPV: &[u8] = include_bytes!("../vsbm/vsbm_vs.spv");
+const SLANG_FS_ORIG_SPV: &[u8] = include_bytes!("../vsbm/vsbm_fs_orig.spv");
+const SLANG_FS_FAST_TRIG_SPV: &[u8] = include_bytes!("../vsbm/vsbm_fs_fast_trig.spv");
+const SLANG_FS_ALGEBRAIC_SPV: &[u8] = include_bytes!("../vsbm/vsbm_fs_algebraic.spv");
+const SLANG_FS_ALGEBRAIC_OPT_SPV: &[u8] = include_bytes!("../vsbm/vsbm_fs_algebraic_opt.spv");
 
 const FAST_TRIG_HELPERS: &str = r#"
 fn fast_atan2(y: f32, x: f32) -> f32 {
@@ -127,15 +140,34 @@ enum Mode {
     FastTrigUnchecked,
     Algebraic,
     AlgebraicUnchecked,
+    SlangOrig,
+    SlangFastTrig,
+    SlangAlgebraic,
+    SlangAlgebraicOpt,
 }
+
+const ALL_MODES: [Mode; 8] = [
+    Mode::Orig,
+    Mode::FastTrigUnchecked,
+    Mode::Algebraic,
+    Mode::AlgebraicUnchecked,
+    Mode::SlangOrig,
+    Mode::SlangFastTrig,
+    Mode::SlangAlgebraic,
+    Mode::SlangAlgebraicOpt,
+];
 
 impl Mode {
     fn label(self) -> &'static str {
         match self {
-            Mode::Orig => "1: orig (checked)",
-            Mode::FastTrigUnchecked => "2: fast-trig (unchecked)",
-            Mode::Algebraic => "3: algebraic (checked)",
-            Mode::AlgebraicUnchecked => "4: algebraic (unchecked)",
+            Mode::Orig => "1: orig (wgsl checked)",
+            Mode::FastTrigUnchecked => "2: fast-trig (wgsl unchecked)",
+            Mode::Algebraic => "3: algebraic (wgsl checked)",
+            Mode::AlgebraicUnchecked => "4: algebraic (wgsl unchecked)",
+            Mode::SlangOrig => "5: slang-orig (spirv)",
+            Mode::SlangFastTrig => "6: slang-fast-trig (spirv)",
+            Mode::SlangAlgebraic => "7: slang-algebraic (spirv)",
+            Mode::SlangAlgebraicOpt => "8: slang-algebraic-opt (spirv)",
         }
     }
 
@@ -145,15 +177,29 @@ impl Mode {
             Mode::FastTrigUnchecked => 1,
             Mode::Algebraic => 2,
             Mode::AlgebraicUnchecked => 3,
+            Mode::SlangOrig => 4,
+            Mode::SlangFastTrig => 5,
+            Mode::SlangAlgebraic => 6,
+            Mode::SlangAlgebraicOpt => 7,
         }
+    }
+
+    fn is_slang(self) -> bool {
+        matches!(
+            self,
+            Mode::SlangOrig
+                | Mode::SlangFastTrig
+                | Mode::SlangAlgebraic
+                | Mode::SlangAlgebraicOpt
+        )
     }
 }
 
 #[derive(Parser, Debug)]
-#[command(about = "Optimized VSBM Mandelbulb Benchmark (wgpu)")]
+#[command(about = "Optimized VSBM Mandelbulb Benchmark (wgpu WGSL & Slang SPIR-V)")]
 struct Args {
-    /// Initial shader mode (keys 1-4 switch live in the window)
-    #[arg(short, long, value_enum, default_value_t = Mode::AlgebraicUnchecked)]
+    /// Initial shader mode (keys 1-8 switch live in the window)
+    #[arg(short, long, value_enum, default_value_t = Mode::SlangAlgebraicOpt)]
     mode: Mode,
 
     /// Target physical pixel side length
@@ -172,9 +218,29 @@ struct Args {
     #[arg(long, default_value_t = 4)]
     frame_latency: u32,
 
-    /// Optional frame limit before exiting
+    /// Optional frame limit before exiting (window mode)
     #[arg(long)]
     max_frames: Option<u64>,
+
+    /// Run offscreen headless benchmark (no window/compositor overhead)
+    #[arg(long)]
+    headless: bool,
+
+    /// In headless mode, benchmark all 8 modes back-to-back on identical camera frames
+    #[arg(long)]
+    bench_all: bool,
+
+    /// In headless mode, verify Slang pixel outputs against corresponding WGSL modes
+    #[arg(long)]
+    verify: bool,
+
+    /// Warmup frames in headless benchmark mode
+    #[arg(long, default_value_t = 20)]
+    warmup: u32,
+
+    /// Timed frames in headless benchmark mode
+    #[arg(long, default_value_t = 200)]
+    frames: u32,
 }
 
 #[repr(C)]
@@ -193,12 +259,530 @@ struct Immediates {
     padding5: f32,
 }
 
+fn make_immediates(elapsed: f32, size: (u32, u32)) -> Immediates {
+    let ang1 = 2.8 + elapsed * 0.5;
+    let ang2: f32 = 0.4;
+    let len = 1.6;
+    let w = size.0 as f32;
+    let h = size.1 as f32;
+    let aspect = w / h;
+
+    Immediates {
+        origin: [
+            len * ang1.cos() * ang2.cos(),
+            len * ang2.sin(),
+            len * ang1.sin() * ang2.cos(),
+        ],
+        canvas_w: w,
+        right: [ang1.sin(), 0.0, -ang1.cos()],
+        canvas_h: h,
+        up: [
+            -ang2.sin() * ang1.cos(),
+            ang2.cos(),
+            -ang2.sin() * ang1.sin(),
+        ],
+        padding3: 0.0,
+        forward: [
+            -ang1.cos() * ang2.cos(),
+            -ang2.sin(),
+            -ang1.sin() * ang2.cos(),
+        ],
+        padding4: 0.0,
+        screen_size: [aspect, 1.0],
+        len,
+        padding5: 0.0,
+    }
+}
+
+fn build_all_pipelines(
+    device: &wgpu::Device,
+    pipeline_layout: &PipelineLayout,
+    texture_format: TextureFormat,
+    supports_passthrough: bool,
+) -> [Option<RenderPipeline>; 8] {
+    let build_wgsl = |wgsl: String, unchecked: bool, label: &str| {
+        let shader = if unchecked {
+            unsafe {
+                device.create_shader_module_trusted(
+                    ShaderModuleDescriptor {
+                        label: Some(label),
+                        source: ShaderSource::Wgsl(wgsl.into()),
+                    },
+                    ShaderRuntimeChecks::unchecked(),
+                )
+            }
+        } else {
+            device.create_shader_module(ShaderModuleDescriptor {
+                label: Some(label),
+                source: ShaderSource::Wgsl(wgsl.into()),
+            })
+        };
+        device.create_render_pipeline(&RenderPipelineDescriptor {
+            label: Some(label),
+            layout: Some(pipeline_layout),
+            vertex: VertexState {
+                module: &shader,
+                entry_point: Some("vs_main"),
+                compilation_options: Default::default(),
+                buffers: &[],
+            },
+            fragment: Some(FragmentState {
+                module: &shader,
+                entry_point: Some("fs_main"),
+                compilation_options: Default::default(),
+                targets: &[Some(ColorTargetState {
+                    format: texture_format,
+                    blend: None,
+                    write_mask: Default::default(),
+                })],
+            }),
+            primitive: PrimitiveState::default(),
+            depth_stencil: None,
+            multisample: MultisampleState::default(),
+            multiview_mask: None,
+            cache: None,
+        })
+    };
+
+    let wgsl_orig = make_dynamic_canvas(BASE_WGSL);
+    let wgsl_fast_trig = build_fast_trig_wgsl();
+    let wgsl_algebraic = build_algebraic_wgsl();
+
+    let mut pipelines: [Option<RenderPipeline>; 8] = [
+        Some(build_wgsl(wgsl_orig, false, "orig-checked")),
+        Some(build_wgsl(wgsl_fast_trig, true, "fast-trig-unchecked")),
+        Some(build_wgsl(wgsl_algebraic.clone(), false, "algebraic-checked")),
+        Some(build_wgsl(wgsl_algebraic, true, "algebraic-unchecked")),
+        None,
+        None,
+        None,
+        None,
+    ];
+
+    if supports_passthrough {
+        let vs_words = wgpu::util::make_spirv_raw(SLANG_VS_SPV);
+        let vs_mod = unsafe {
+            device.create_shader_module_passthrough(ShaderModuleDescriptorPassthrough {
+                label: Some("vsbm-slang-vs"),
+                num_workgroups: (0, 0, 0),
+                spirv: Some(vs_words),
+                dxil: None,
+                msl: None,
+                hlsl: None,
+                glsl: None,
+                wgsl: None,
+                metallib: None,
+            })
+        };
+
+        let build_slang = |fs_bytes: &[u8], label: &str| {
+            let fs_words = wgpu::util::make_spirv_raw(fs_bytes);
+            let fs_mod = unsafe {
+                device.create_shader_module_passthrough(ShaderModuleDescriptorPassthrough {
+                    label: Some(label),
+                    num_workgroups: (0, 0, 0),
+                    spirv: Some(fs_words),
+                    dxil: None,
+                    msl: None,
+                    hlsl: None,
+                    glsl: None,
+                    wgsl: None,
+                    metallib: None,
+                })
+            };
+            device.create_render_pipeline(&RenderPipelineDescriptor {
+                label: Some(label),
+                layout: Some(pipeline_layout),
+                vertex: VertexState {
+                    module: &vs_mod,
+                    entry_point: Some("vs_main"),
+                    compilation_options: Default::default(),
+                    buffers: &[],
+                },
+                fragment: Some(FragmentState {
+                    module: &fs_mod,
+                    entry_point: Some("fs_main"),
+                    compilation_options: Default::default(),
+                    targets: &[Some(ColorTargetState {
+                        format: texture_format,
+                        blend: None,
+                        write_mask: Default::default(),
+                    })],
+                }),
+                primitive: PrimitiveState::default(),
+                depth_stencil: None,
+                multisample: MultisampleState::default(),
+                multiview_mask: None,
+                cache: None,
+            })
+        };
+
+        pipelines[4] = Some(build_slang(SLANG_FS_ORIG_SPV, "slang-orig"));
+        pipelines[5] = Some(build_slang(SLANG_FS_FAST_TRIG_SPV, "slang-fast-trig"));
+        pipelines[6] = Some(build_slang(SLANG_FS_ALGEBRAIC_SPV, "slang-algebraic"));
+        pipelines[7] = Some(build_slang(
+            SLANG_FS_ALGEBRAIC_OPT_SPV,
+            "slang-algebraic-opt",
+        ));
+    }
+
+    pipelines
+}
+
+fn render_offscreen_frame(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    pipeline: &RenderPipeline,
+    texture: &wgpu::Texture,
+    size: (u32, u32),
+    elapsed: f32,
+) -> Vec<u8> {
+    let view = texture.create_view(&TextureViewDescriptor::default());
+    let imm = make_immediates(elapsed, size);
+
+    let bytes_per_pixel = 4u32;
+    let unpadded_bpr = size.0 * bytes_per_pixel;
+    let align = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
+    let padded_bpr = unpadded_bpr.div_ceil(align) * align;
+    let buf_size = (padded_bpr as u64) * (size.1 as u64);
+
+    let staging = device.create_buffer(&BufferDescriptor {
+        label: Some("vsbm-readback"),
+        size: buf_size,
+        usage: BufferUsages::COPY_DST | BufferUsages::MAP_READ,
+        mapped_at_creation: false,
+    });
+
+    let mut encoder = device.create_command_encoder(&CommandEncoderDescriptor {
+        label: Some("Verify Encoder"),
+    });
+    {
+        let mut pass = encoder.begin_render_pass(&RenderPassDescriptor {
+            label: Some("Verify Pass"),
+            color_attachments: &[Some(RenderPassColorAttachment {
+                view: &view,
+                depth_slice: None,
+                resolve_target: None,
+                ops: Operations {
+                    load: LoadOp::DontCare(LoadOpDontCare::default()),
+                    store: StoreOp::Store,
+                },
+            })],
+            depth_stencil_attachment: None,
+            occlusion_query_set: None,
+            timestamp_writes: None,
+            multiview_mask: None,
+        });
+        pass.set_pipeline(pipeline);
+        pass.set_immediates(0, bytes_of(&imm));
+        pass.draw(0..6, 0..1);
+    }
+    encoder.copy_texture_to_buffer(
+        TexelCopyTextureInfo {
+            texture,
+            mip_level: 0,
+            origin: Origin3d::ZERO,
+            aspect: TextureAspect::All,
+        },
+        TexelCopyBufferInfo {
+            buffer: &staging,
+            layout: TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(padded_bpr),
+                rows_per_image: Some(size.1),
+            },
+        },
+        Extent3d {
+            width: size.0,
+            height: size.1,
+            depth_or_array_layers: 1,
+        },
+    );
+
+    queue.submit([encoder.finish()]);
+
+    let slice = staging.slice(..);
+    let (tx, rx) = std::sync::mpsc::channel();
+    slice.map_async(MapMode::Read, move |res| {
+        let _ = tx.send(res);
+    });
+    let _ = device.poll(PollType::wait_indefinitely());
+    rx.recv().unwrap().expect("Failed to map readback buffer");
+
+    let data = slice.get_mapped_range();
+    let mut pixels = Vec::with_capacity((size.0 * size.1 * 4) as usize);
+    for row in 0..size.1 {
+        let start = (row * padded_bpr) as usize;
+        pixels.extend_from_slice(&data[start..start + unpadded_bpr as usize]);
+    }
+    drop(data);
+    staging.unmap();
+    pixels
+}
+
+fn compare_pixels(ref_px: &[u8], test_px: &[u8]) -> (u8, f64, usize, usize) {
+    assert_eq!(ref_px.len(), test_px.len());
+    let num_pixels = ref_px.len() / 4;
+    let mut max_diff = 0u8;
+    let mut sum_abs = 0u64;
+    let mut diff_gt1_pixels = 0usize;
+    let mut non_black_pixels = 0usize;
+
+    for i in 0..num_pixels {
+        let r0 = &ref_px[4 * i..4 * i + 4];
+        let t0 = &test_px[4 * i..4 * i + 4];
+        if r0[0] != 0 || r0[1] != 0 || r0[2] != 0 || r0[3] != 0 {
+            non_black_pixels += 1;
+        }
+        let mut p_max = 0u8;
+        for c in 0..4 {
+            let d = r0[c].abs_diff(t0[c]);
+            sum_abs += d as u64;
+            if d > p_max {
+                p_max = d;
+            }
+        }
+        if p_max > max_diff {
+            max_diff = p_max;
+        }
+        if p_max > 1 {
+            diff_gt1_pixels += 1;
+        }
+    }
+    let mae = sum_abs as f64 / (ref_px.len() as f64);
+    (max_diff, mae, diff_gt1_pixels, non_black_pixels)
+}
+
+fn run_headless(args: &Args) {
+    let instance = Instance::new(InstanceDescriptor {
+        backends: Backends::from_env().unwrap_or(Backends::VULKAN),
+        flags: InstanceFlags::from_env_or_default(),
+        memory_budget_thresholds: Default::default(),
+        backend_options: Default::default(),
+        display: None,
+    });
+
+    let adapter = pollster::block_on(instance.request_adapter(&RequestAdapterOptions {
+        power_preference: wgpu::PowerPreference::HighPerformance,
+        compatible_surface: None,
+        force_fallback_adapter: false,
+    }))
+    .expect("No suitable GPU adapter found");
+
+    let info = adapter.get_info();
+    let supports_passthrough = adapter.features().contains(Features::PASSTHROUGH_SHADERS);
+    println!(
+        "Adapter: {} ({}, {:?}) | PASSTHROUGH_SHADERS={}",
+        info.name, info.driver_info, info.backend, supports_passthrough
+    );
+
+    let mut required_features = Features::IMMEDIATES;
+    let experimental_features = if supports_passthrough {
+        required_features |= Features::PASSTHROUGH_SHADERS;
+        unsafe { ExperimentalFeatures::enabled() }
+    } else {
+        ExperimentalFeatures::disabled()
+    };
+
+    let (device, queue) = pollster::block_on(adapter.request_device(&DeviceDescriptor {
+        label: Some("vsbm-headless-device"),
+        required_features,
+        required_limits: Limits {
+            max_immediate_size: 80,
+            ..Default::default()
+        },
+        experimental_features,
+        memory_hints: wgpu::MemoryHints::Performance,
+        trace: Default::default(),
+    }))
+    .expect("Failed to create wgpu device");
+
+    let texture_format = TextureFormat::Bgra8Unorm;
+    let size = (args.size, args.size);
+    let pipeline_layout = device.create_pipeline_layout(&PipelineLayoutDescriptor {
+        label: Some("VSBM Pipeline Layout"),
+        bind_group_layouts: &[],
+        immediate_size: 80,
+    });
+
+    let pipelines = build_all_pipelines(&device, &pipeline_layout, texture_format, supports_passthrough);
+
+    let texture = device.create_texture(&TextureDescriptor {
+        label: Some("vsbm-offscreen-target"),
+        size: Extent3d {
+            width: size.0,
+            height: size.1,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: TextureDimension::D2,
+        format: texture_format,
+        usage: TextureUsages::RENDER_ATTACHMENT | TextureUsages::COPY_SRC,
+        view_formats: &[],
+    });
+
+    if args.verify || args.bench_all {
+        println!("\n=== Pixel-level verification ({}x{}, elapsed=1.20) ===", size.0, size.1);
+        let test_elapsed = 1.20f32;
+        let ref_orig = render_offscreen_frame(
+            &device,
+            &queue,
+            pipelines[Mode::Orig.index()].as_ref().unwrap(),
+            &texture,
+            size,
+            test_elapsed,
+        );
+        let ref_fast = render_offscreen_frame(
+            &device,
+            &queue,
+            pipelines[Mode::FastTrigUnchecked.index()].as_ref().unwrap(),
+            &texture,
+            size,
+            test_elapsed,
+        );
+        let ref_alg = render_offscreen_frame(
+            &device,
+            &queue,
+            pipelines[Mode::AlgebraicUnchecked.index()].as_ref().unwrap(),
+            &texture,
+            size,
+            test_elapsed,
+        );
+
+        let pairs: &[(Mode, &str, &[u8])] = &[
+            (Mode::AlgebraicUnchecked, "orig (wgsl)", &ref_orig),
+            (Mode::SlangOrig, "orig (wgsl)", &ref_orig),
+            (Mode::SlangFastTrig, "fast-trig (wgsl)", &ref_fast),
+            (Mode::SlangAlgebraic, "algebraic (wgsl)", &ref_alg),
+            (Mode::SlangAlgebraicOpt, "algebraic (wgsl)", &ref_alg),
+            (Mode::SlangAlgebraicOpt, "orig (wgsl)", &ref_orig),
+        ];
+
+        for &(mode, ref_name, ref_buf) in pairs {
+            let Some(pipe) = pipelines[mode.index()].as_ref() else {
+                println!("  {:<32} SKIPPED (no passthrough)", mode.label());
+                continue;
+            };
+            let px = render_offscreen_frame(&device, &queue, pipe, &texture, size, test_elapsed);
+            let (max_diff, mae, gt1, non_black) = compare_pixels(ref_buf, &px);
+            let total = (size.0 * size.1) as f64;
+            println!(
+                "  {:<32} vs {:<18} | max_ch_diff={:<3} | MAE={:.5} | diff>1px={:<6} ({:.4}%) | lit_px={}",
+                mode.label(),
+                ref_name,
+                max_diff,
+                mae,
+                gt1,
+                (gt1 as f64) * 100.0 / total,
+                non_black
+            );
+        }
+    }
+
+    let modes_to_bench: Vec<Mode> = if args.bench_all {
+        ALL_MODES.to_vec()
+    } else {
+        vec![args.mode]
+    };
+
+    println!(
+        "\n=== Headless GPU Benchmark ({}x{}, warmup={}, frames={}) ===",
+        size.0, size.1, args.warmup, args.frames
+    );
+
+    let view = texture.create_view(&TextureViewDescriptor::default());
+    let mut results: Vec<(Mode, f64, f64)> = Vec::new();
+
+    for mode in modes_to_bench {
+        let Some(pipe) = pipelines[mode.index()].as_ref() else {
+            println!("  {:<32} SKIPPED (PASSTHROUGH_SHADERS unavailable)", mode.label());
+            continue;
+        };
+
+        // Warmup
+        let mut elapsed = 0.0f32;
+        for _ in 0..args.warmup {
+            elapsed += 0.012;
+            let imm = make_immediates(elapsed, size);
+            let mut encoder = device.create_command_encoder(&CommandEncoderDescriptor::default());
+            {
+                let mut pass = encoder.begin_render_pass(&RenderPassDescriptor {
+                    label: None,
+                    color_attachments: &[Some(RenderPassColorAttachment {
+                        view: &view,
+                        depth_slice: None,
+                        resolve_target: None,
+                        ops: Operations {
+                            load: LoadOp::DontCare(LoadOpDontCare::default()),
+                            store: StoreOp::Store,
+                        },
+                    })],
+                    depth_stencil_attachment: None,
+                    occlusion_query_set: None,
+                    timestamp_writes: None,
+                    multiview_mask: None,
+                });
+                pass.set_pipeline(pipe);
+                pass.set_immediates(0, bytes_of(&imm));
+                pass.draw(0..6, 0..1);
+            }
+            queue.submit([encoder.finish()]);
+        }
+        let _ = device.poll(PollType::wait_indefinitely());
+
+        // Timed run: identical camera trajectory starting at elapsed = 0.0
+        elapsed = 0.0;
+        let t0 = Instant::now();
+        for _ in 0..args.frames {
+            elapsed += 0.012;
+            let imm = make_immediates(elapsed, size);
+            let mut encoder = device.create_command_encoder(&CommandEncoderDescriptor::default());
+            {
+                let mut pass = encoder.begin_render_pass(&RenderPassDescriptor {
+                    label: None,
+                    color_attachments: &[Some(RenderPassColorAttachment {
+                        view: &view,
+                        depth_slice: None,
+                        resolve_target: None,
+                        ops: Operations {
+                            load: LoadOp::DontCare(LoadOpDontCare::default()),
+                            store: StoreOp::Store,
+                        },
+                    })],
+                    depth_stencil_attachment: None,
+                    occlusion_query_set: None,
+                    timestamp_writes: None,
+                    multiview_mask: None,
+                });
+                pass.set_pipeline(pipe);
+                pass.set_immediates(0, bytes_of(&imm));
+                pass.draw(0..6, 0..1);
+            }
+            queue.submit([encoder.finish()]);
+        }
+        let _ = device.poll(PollType::wait_indefinitely());
+        let dt = t0.elapsed().as_secs_f64();
+        let fps = args.frames as f64 / dt;
+        let ms = dt * 1000.0 / args.frames as f64;
+        results.push((mode, fps, ms));
+        println!("  {:<32} | {:8.2} FPS | {:6.3} ms/frame", mode.label(), fps, ms);
+    }
+
+    if let Some(&(_, base_fps, _)) = results.iter().find(|(m, _, _)| *m == Mode::Orig) {
+        println!("\nRelative speedup vs orig (wgsl checked = {:.2} FPS):", base_fps);
+        for (mode, fps, _) in &results {
+            println!("  {:<32} | {:.2}x", mode.label(), fps / base_fps);
+        }
+    }
+}
+
 struct State {
     surface: Surface<'static>,
     device: wgpu::Device,
     queue: wgpu::Queue,
     size: (u32, u32),
-    pipelines: [RenderPipeline; 4],
+    pipelines: [Option<RenderPipeline>; 8],
     mode: Mode,
     elapsed: f32,
     texture_format: TextureFormat,
@@ -227,20 +811,29 @@ impl State {
             .expect("No suitable GPU adapter found");
 
         let info = adapter.get_info();
+        let supports_passthrough = adapter.features().contains(Features::PASSTHROUGH_SHADERS);
         println!(
-            "Adapter: {} ({}, {:?})",
-            info.name, info.driver_info, info.backend
+            "Adapter: {} ({}, {:?}) | PASSTHROUGH_SHADERS={}",
+            info.name, info.driver_info, info.backend, supports_passthrough
         );
+
+        let mut required_features = Features::IMMEDIATES;
+        let experimental_features = if supports_passthrough {
+            required_features |= Features::PASSTHROUGH_SHADERS;
+            unsafe { ExperimentalFeatures::enabled() }
+        } else {
+            ExperimentalFeatures::disabled()
+        };
 
         let (device, queue) = adapter
             .request_device(&DeviceDescriptor {
                 label: None,
-                required_features: Features::IMMEDIATES,
+                required_features,
                 required_limits: Limits {
                     max_immediate_size: 80,
                     ..Default::default()
                 },
-                experimental_features: Default::default(),
+                experimental_features,
                 memory_hints: Default::default(),
                 trace: Default::default(),
             })
@@ -278,64 +871,21 @@ impl State {
             immediate_size: 80,
         });
 
-        let build_pipeline = |wgsl: String, unchecked: bool, label: &str| {
-            let shader = if unchecked {
-                unsafe {
-                    device.create_shader_module_trusted(
-                        ShaderModuleDescriptor {
-                            label: Some(label),
-                            source: ShaderSource::Wgsl(wgsl.into()),
-                        },
-                        ShaderRuntimeChecks::unchecked(),
-                    )
-                }
-            } else {
-                device.create_shader_module(ShaderModuleDescriptor {
-                    label: Some(label),
-                    source: ShaderSource::Wgsl(wgsl.into()),
-                })
-            };
-            device.create_render_pipeline(&RenderPipelineDescriptor {
-                label: Some(label),
-                layout: Some(&pipeline_layout),
-                vertex: VertexState {
-                    module: &shader,
-                    entry_point: Some("vs_main"),
-                    compilation_options: Default::default(),
-                    buffers: &[],
-                },
-                fragment: Some(FragmentState {
-                    module: &shader,
-                    entry_point: Some("fs_main"),
-                    compilation_options: Default::default(),
-                    targets: &[Some(ColorTargetState {
-                        format: texture_format,
-                        blend: None,
-                        write_mask: Default::default(),
-                    })],
-                }),
-                primitive: PrimitiveState::default(),
-                depth_stencil: None,
-                multisample: MultisampleState::default(),
-                multiview_mask: None,
-                cache: None,
-            })
+        let pipelines =
+            build_all_pipelines(&device, &pipeline_layout, texture_format, supports_passthrough);
+
+        let mode = if initial_mode.is_slang() && !supports_passthrough {
+            eprintln!(
+                "Warning: PASSTHROUGH_SHADERS unavailable, falling back to algebraic-unchecked"
+            );
+            Mode::AlgebraicUnchecked
+        } else {
+            initial_mode
         };
 
-        let wgsl_orig = make_dynamic_canvas(BASE_WGSL);
-        let wgsl_fast_trig = build_fast_trig_wgsl();
-        let wgsl_algebraic = build_algebraic_wgsl();
-
-        let pipelines = [
-            build_pipeline(wgsl_orig, false, "orig-checked"),
-            build_pipeline(wgsl_fast_trig, true, "fast-trig-unchecked"),
-            build_pipeline(wgsl_algebraic.clone(), false, "algebraic-checked"),
-            build_pipeline(wgsl_algebraic, true, "algebraic-unchecked"),
-        ];
-
         println!(
-            "Mode: {} (press keys 1-4 to switch live, Q/Esc to quit)",
-            initial_mode.label()
+            "Mode: {} (press keys 1-8 to switch live, Q/Esc to quit)",
+            mode.label()
         );
 
         let state = Self {
@@ -344,7 +894,7 @@ impl State {
             queue,
             size,
             pipelines,
-            mode: initial_mode,
+            mode,
             elapsed: 0.0,
             texture_format,
             present_mode,
@@ -379,38 +929,7 @@ impl State {
 
     fn update(&mut self) {
         self.elapsed += 0.012;
-        let ang1 = 2.8 + self.elapsed * 0.5;
-        let ang2: f32 = 0.4;
-        let len = 1.6;
-        let w = self.size.0 as f32;
-        let h = self.size.1 as f32;
-        let aspect = w / h;
-
-        self.immediates = Immediates {
-            origin: [
-                len * ang1.cos() * ang2.cos(),
-                len * ang2.sin(),
-                len * ang1.sin() * ang2.cos(),
-            ],
-            canvas_w: w,
-            right: [ang1.sin(), 0.0, -ang1.cos()],
-            canvas_h: h,
-            up: [
-                -ang2.sin() * ang1.cos(),
-                ang2.cos(),
-                -ang2.sin() * ang1.sin(),
-            ],
-            padding3: 0.0,
-            forward: [
-                -ang1.cos() * ang2.cos(),
-                -ang2.sin(),
-                -ang1.sin() * ang2.cos(),
-            ],
-            padding4: 0.0,
-            screen_size: [aspect, 1.0],
-            len,
-            padding5: 0.0,
-        };
+        self.immediates = make_immediates(self.elapsed, self.size);
     }
 
     fn frame(&mut self, before_submit: impl FnOnce()) -> bool {
@@ -449,7 +968,7 @@ impl State {
                 timestamp_writes: None,
                 multiview_mask: None,
             });
-            pass.set_pipeline(&self.pipelines[self.mode.index()]);
+            pass.set_pipeline(self.pipelines[self.mode.index()].as_ref().unwrap());
             pass.set_immediates(0, bytes_of(&self.immediates));
             pass.draw(0..6, 0..1);
         }
@@ -635,6 +1154,10 @@ impl ApplicationHandler for App {
                     KeyCode::Digit2 => Some(Mode::FastTrigUnchecked),
                     KeyCode::Digit3 => Some(Mode::Algebraic),
                     KeyCode::Digit4 => Some(Mode::AlgebraicUnchecked),
+                    KeyCode::Digit5 => Some(Mode::SlangOrig),
+                    KeyCode::Digit6 => Some(Mode::SlangFastTrig),
+                    KeyCode::Digit7 => Some(Mode::SlangAlgebraic),
+                    KeyCode::Digit8 => Some(Mode::SlangAlgebraicOpt),
                     KeyCode::Escape | KeyCode::KeyQ => {
                         event_loop.exit();
                         None
@@ -642,11 +1165,15 @@ impl ApplicationHandler for App {
                     _ => None,
                 };
                 if let Some(m) = new_mode {
-                    state.mode = m;
-                    self.fps = FpsStat::new();
-                    println!("Switched mode -> {}", m.label());
-                    if let Some(w) = &self.window {
-                        w.set_title(&format!("VSBM | {}", m.label()));
+                    if state.pipelines[m.index()].is_none() {
+                        eprintln!("Mode {} unavailable (PASSTHROUGH_SHADERS not supported)", m.label());
+                    } else {
+                        state.mode = m;
+                        self.fps = FpsStat::new();
+                        println!("Switched mode -> {}", m.label());
+                        if let Some(w) = &self.window {
+                            w.set_title(&format!("VSBM | {}", m.label()));
+                        }
                     }
                 }
             }
@@ -666,6 +1193,11 @@ impl ApplicationHandler for App {
 
 fn main() {
     let args = Args::parse();
+    if args.headless || args.bench_all || args.verify {
+        run_headless(&args);
+        return;
+    }
+
     let event_loop = EventLoop::new().unwrap();
     event_loop.set_control_flow(ControlFlow::Poll);
 

@@ -1,3 +1,4 @@
+pub mod kaprekar;
 pub mod p2wpkh_vanity;
 
 use std::env;
