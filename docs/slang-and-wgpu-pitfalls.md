@@ -48,6 +48,7 @@ Across all three Slang-enabled benchmarks, Slang SPIR-V consistently beat even `
 | `kaprekar-gpu` (`0..=10^18`, `u64`) | 165.89 G bases/s | **216.67 G bases/s** | **+30.6%** |
 | `kaprekar-gpu` (`0..=10^22`, `u128`) | 91.06 G bases/s | **104.04 G bases/s** | **+14.3%** |
 | `kaprekar-gpu` (`10^15`, 10B `u128`) | 63.57 G bases/s | **74.57 G bases/s** | **+17.3%** |
+| `sha256-miner-opt` (`iter=64 / 2048`) | 2.488 / 2.833 GH/s | **2.973 / 3.329 GH/s** | **+19.5% / +17.5%** |
 
 Key reasons Slang wins:
 1. **Mature IR & optimization pipeline (`slangc -O3`)**: Clean SSA emission without Naga's bounds/loop instrumentation, better CSE/LICM/register allocation, and optional `-fp-mode fast`.

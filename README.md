@@ -9,7 +9,7 @@ A collection of GPU graphics and GPGPU compute benchmarks written in Rust on top
 | `vsbm` / `vsbm-opt` | Graphics (Fragment Raymarcher) | WGSL (checked / unchecked), **Slang SPIR-V** | Mandelbulb 3D raymarcher (`cznull.github.io/vsbm` port); algebraic & division-free power-8 kernels; live key switching (`1–8`) + `--headless` deterministic benchmark & pixel verification | [docs/vsbm.md](docs/vsbm.md) |
 | `p2wpkh-vanity` | Compute (Elliptic Curve + Hashing) | WGSL (`u32` / `u64`), **Slang SPIR-V** | Bitcoin SegWit v0 (`bc1q...`) vanity address generator with full-address substring matching, `?` wildcards, multi-pattern, Montgomery batch inversion (`BATCH_M=64`), SoA scratch, CPU `bitcoin` crate verification | [docs/p2wpkh-vanity.md](docs/p2wpkh-vanity.md) |
 | `kaprekar-gpu` | Compute (64/128-bit Number Theory) | WGSL (`u64` / `u128`), **Slang SPIR-V** (`OpIAddCarry`) | Exact Kaprekar number finder up to `u128::MAX` (`x <= u64::MAX`); mod-9 filter + Granlund-Montgomery exact divisibility + multiplication-free quadratic finite-difference recurrence + inline SPIR-V `OpIAddCarry` | [docs/kaprekar.md](docs/kaprekar.md) |
-| `sha256-miner` / `sha256-miner-opt` | Compute (SHA-256) | WGSL (original / optimized) | GPU SHA-256 PoW simulator; `sha256-miner-opt` eliminates local-array spilling via 16-word rolling register schedule and 64 unrolled rounds | — |
+| `sha256-miner` / `sha256-miner-opt` | Compute (SHA-256) | WGSL (naive / opt), **Slang SPIR-V** | GPU SHA-256 PoW simulator; Slang midstate skips Rounds 0..6, collapses Round 7 to 3 adds, and precomputes `W16..W36` partial sums (**3.33 GH/s**, **13×** over naive) | [docs/sha256-miner.md](docs/sha256-miner.md) |
 
 Also see **[docs/slang-and-wgpu-pitfalls.md](docs/slang-and-wgpu-pitfalls.md)** for engineering notes on `wgpu`/Naga compute performance pitfalls (`gfx-rs/wgpu` Discussion #9020) and Slang → SPIR-V passthrough compilation guidelines.
 
@@ -53,6 +53,14 @@ All numbers measured on:
 | `10^15` range (100 M, 30 digits) | 100 M | 3,542.3 ms (0.028 G/s) | 3.45 ms (29.02 G/s) | **3.34 ms (29.98 G/s)** | **1,062×** | +3.3% |
 | `10^15` range (10 B, 30 digits) | 10 B | ~354 s (est.) | 157.32 ms (63.57 G/s) | **134.11 ms (74.57 G/s)** | **~2,640×** | **+17.3%** |
 
+### 4. SHA-256 Miner (`dx=2048, wg=256`, 5s sustained)
+
+| Backend | `iter=64` | `iter=1024` | `iter=2048` | vs Naive |
+|---|---:|---:|---:|---:|
+| Naive `sha256-miner` (WGSL) | 0.256 GH/s | — | — | 1.00× |
+| `sha256-miner-opt` WGSL (`--unchecked`) | 2.488 GH/s | 2.773 GH/s | 2.833 GH/s | 9.72× – 11.07× |
+| **`sha256-miner-opt` Slang SPIR-V** | **2.973 GH/s (+19.5%)** | **3.258 GH/s (+17.5%)** | **3.329 GH/s (+17.5%)** | **11.61× – 13.00×** |
+
 ---
 
 ## Building & Testing
@@ -82,8 +90,9 @@ cargo run --release --bin p2wpkh-vanity -- --shader slang --benchmark 10 -w 1024
 # 3. Kaprekar GPU finder
 cargo run --release --bin kaprekar-gpu -- --shader slang -s 0 -e 100000000000000000000 -b
 
-# 4. SHA-256 miner benchmark
-cargo run --release --bin sha256-miner-opt -- --difficulty 32 --unchecked
+# 4. SHA-256 miner benchmark (Slang default, or --shader wgsl --unchecked)
+cargo run --release --bin sha256-miner-opt -- --shader slang --benchmark 5 -i 2048 -q
+cargo run --release --bin sha256-miner-opt -- --shader slang -d 32 --start 00
 ```
 
 ### Recompiling Slang Shaders (Optional)
@@ -94,6 +103,7 @@ Only needed if you modify `.slang` sources. Requires `slangc` (e.g. `shader-slan
 ./src/vsbm/shaders/compile-slang.sh
 ./src/p2wpkh_vanity/shaders/compile-slang.sh
 ./src/kaprekar/shaders/compile-slang.sh
+./src/sha256_miner/shaders/compile-slang.sh
 ```
 
 ---
@@ -128,7 +138,10 @@ src/
 ├── sha256_miner/
 │   └── shaders/
 │       ├── sha256-miner.wgsl
-│       └── sha256-miner-d32.wgsl
+│       ├── sha256-miner-d32.wgsl
+│       ├── sha256_miner.slang      # Slang midstate + W16..W36 constant-folded SHA-256
+│       ├── compile-slang.sh
+│       └── sha256_miner.spv
 └── bin/
     ├── vsbm.rs, vsbm-opt.rs
     ├── p2wpkh-vanity.rs
@@ -141,5 +154,6 @@ docs/
 ├── slang-and-wgpu-pitfalls.md
 ├── vsbm.md
 ├── p2wpkh-vanity.md
-└── kaprekar.md
+├── kaprekar.md
+└── sha256-miner.md
 ```
