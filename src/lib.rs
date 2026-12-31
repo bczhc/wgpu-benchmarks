@@ -1,3 +1,5 @@
+pub mod p2wpkh_vanity;
+
 use std::env;
 use std::time::{Duration, Instant};
 

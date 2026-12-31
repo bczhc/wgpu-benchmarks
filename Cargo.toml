@@ -9,7 +9,7 @@ wgpu = { path = "/mnt/nvme/open-source/wgpu/wgpu" }
 anyhow = "1.0.101"
 pollster = "0.4.0"
 winit = "0.30.12"
-bytemuck = "1.25.0"
+bytemuck = { version = "1.25.0", features = ["derive"] }
 clap = { version = "4.5.58", features = ["derive"] }
 env_logger = "0.11.9"
 log = "0.4.29"
@@ -17,3 +17,6 @@ tokio = { version = "1.49.0", features = ["full"] }
 sha2 = "0.10.9"
 num-format = "0.4.4"
 hex = "0.4.3"
+bitcoin = { version = "0.32", features = ["rand-std"] }
+rand = "0.8"
+ctrlc = "3.4"
